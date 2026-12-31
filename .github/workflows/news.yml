@@ -1,6 +1,12 @@
 name: Nova - Aksys and Otomate News
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - newsbot.py
+      - tests/**
+      - .github/workflows/news.yml
   workflow_dispatch:
     inputs:
       send_test_message:
