@@ -86,5 +86,40 @@ class NewsBotTests(unittest.TestCase):
             self.assertEqual(len(sender.sent), 2)
             self.assertEqual(len(json.loads(p.read_text())["backfilled"]), 2)
 
+    def test_translation_failure_does_not_block_delivery(self):
+        item = newsbot.News("Otomate (Japan)", "新作ゲーム発表", "https://www.otomate-p.jp/news/", original_title="新作ゲーム発表")
+        with patch.object(newsbot, "translator", side_effect=RuntimeError("Offline model temporarily missing")):
+            translated = newsbot.translate(item)
+        self.assertEqual(translated.title, item.title)
+        self.assertIn("translation temporarily unavailable", translated.summary)
+        self.assertEqual(translated.original_title, item.original_title)
+
+    def test_bad_discord_embed_falls_back_to_plain_text(self):
+        class FakeSession:
+            def __init__(self):
+                self.calls = []
+            def post(self, url, json, timeout):
+                self.calls.append(json)
+                return type("Reply", (), {"status_code": 400 if len(self.calls) == 1 else 204})()
+        session = FakeSession()
+        item = newsbot.News("Otomate (Japan)", "Game announced", "https://www.otomate-p.jp/news/post-1/", original_title="新作ゲーム")
+        newsbot.send(session, "https://discord.com/api/webhooks/example/key", item)
+        self.assertEqual(len(session.calls), 2)
+        self.assertIn("embeds", session.calls[0])
+        self.assertIn("content", session.calls[1])
+        self.assertIn("Game announced", session.calls[1]["content"])
+
+    def test_discord_502_retries_and_succeeds(self):
+        class FakeSession:
+            def __init__(self):
+                self.calls = 0
+            def post(self, url, json, timeout):
+                self.calls += 1
+                return type("Reply", (), {"status_code": 502 if self.calls == 1 else 204})()
+        session = FakeSession()
+        with patch.object(newsbot.time, "sleep"):
+            newsbot.send(session, "https://discord.com/api/webhooks/example/key", newsbot.News("Aksys Games", "New game announced", "https://www.aksysgames.com/blog/"))
+        self.assertEqual(session.calls, 2)
+
 if __name__ == "__main__":
     unittest.main()
