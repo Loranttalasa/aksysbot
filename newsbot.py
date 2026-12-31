@@ -150,10 +150,23 @@ def translator():
 def translate(item):
     if item.source != "Otomate (Japan)":
         return item
-    english = clean(translator().translate(item.title))
-    if not english:
-        raise ValueError("Japanese translation was empty")
-    return News(item.source, english, item.url, item.date, original_title=item.original_title)
+    try:
+        english = clean(translator().translate(item.title))
+        if not english:
+            raise ValueError("Japanese translation was empty")
+        return News(item.source, english, item.url, item.date, original_title=item.original_title)
+    except Exception as exc:
+        # A missing or temporarily broken translation model must not block news delivery.
+        # Do not mark this Japanese title as an English translation.
+        LOG.warning("Japanese translation failed (%s); posting the original with a warning", type(exc).__name__)
+        return News(
+            item.source,
+            item.original_title or item.title,
+            item.url,
+            item.date,
+            summary="⚠️ English translation temporarily unavailable. Original Japanese headline below; follow the source link for details.",
+            original_title=item.original_title or item.title,
+        )
 
 def read_state(path):
     if not path.exists():
@@ -170,6 +183,37 @@ def save_state(path, data):
     temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
     temp.replace(path)
 
+def post_to_discord(session, webhook, payload, allow_embed_fallback=False):
+    """Retry transient Discord errors. Return False only when rich embed needs a text fallback."""
+    for attempt in range(5):
+        try:
+            response = session.post(webhook, json=payload, timeout=25)
+        except requests.RequestException as exc:
+            LOG.warning("Discord network request failed (%s), attempt %d/5", type(exc).__name__, attempt + 1)
+            if attempt == 4:
+                raise RuntimeError("Discord connection failed after 5 attempts") from None
+            time.sleep(min(2 ** attempt, 16))
+            continue
+
+        if 200 <= response.status_code < 300:
+            return True
+        if response.status_code == 400 and allow_embed_fallback:
+            LOG.warning("Discord rejected rich embed (HTTP 400); trying plain text")
+            return False
+        if response.status_code in (408, 429, 500, 502, 503, 504) and attempt < 4:
+            delay = min(2 ** attempt, 16)
+            if response.status_code == 429:
+                try:
+                    delay = min(max(float(response.json().get("retry_after", 2)), 1), 30)
+                except (AttributeError, TypeError, ValueError):
+                    delay = 2
+            LOG.warning("Discord HTTP %s, retry %d/5", response.status_code, attempt + 1)
+            time.sleep(delay)
+            continue
+        raise RuntimeError(f"Discord HTTP {response.status_code}")
+    raise RuntimeError("Discord delivery failed after retries")
+
+
 def send(session, webhook, item):
     japanese = item.source == "Otomate (Japan)"
     embed = {
@@ -178,22 +222,25 @@ def send(session, webhook, item):
         "description": (item.summary or ("Japanese announcement (headline translated automatically)." if japanese else "New Aksys Games announcement."))[:3500],
         "color": 0xD75D9B if japanese else 0x5479CD,
         "author": {"name": "🇯🇵 Otomate — Japanese news" if japanese else "🇺🇸 Aksys Games — Official news"},
-        "fields": ([{"name": "Original Japanese title", "value": item.original_title[:1000], "inline": False}] if japanese else []) + ([{"name": "Published", "value": item.date, "inline": True}] if item.date else []),
-        "footer": {"text": "Machine translated • Japanese release ≠ English localization" if japanese else "Official Aksys Games announcement"},
+        "fields": ([{"name": "Original Japanese title", "value": item.original_title[:1000], "inline": False}] if japanese and item.original_title else []) + ([{"name": "Published", "value": item.date, "inline": True}] if item.date else []),
+        "footer": {"text": "Machine translation when available • Japanese release ≠ English localization" if japanese else "Official Aksys Games announcement"},
     }
-    for attempt in range(6):
-        response = session.post(webhook, json={"username": "Nova News Bot", "embeds": [embed], "allowed_mentions": {"parse": []}}, timeout=25)
-        if 200 <= response.status_code < 300:
-            return
-        if response.status_code == 429 and attempt < 5:
-            try:
-                delay = float(response.json().get("retry_after", 2))
-            except (AttributeError, TypeError, ValueError):
-                delay = 2
-            LOG.warning("Discord rate limited us; sleeping %.1f seconds", delay)
-            time.sleep(min(max(delay + 0.5, 1), 30))
-            continue
-        raise RuntimeError(f"Discord replied HTTP {response.status_code}")
+    payload = {"username": "Nova News Bot", "embeds": [embed], "allowed_mentions": {"parse": []}}
+    if post_to_discord(session, webhook, payload, allow_embed_fallback=True):
+        return
+    # A bad rich embed must not prevent publishing a valid news item.
+    notice = item.summary if "translation temporarily unavailable" in item.summary else ""
+    content = "\n".join(
+        part for part in (
+            f"🌸 **{item.source}: {item.title[:150]}**",
+            f"Original Japanese: {item.original_title[:250]}" if japanese and item.original_title else "",
+            notice,
+            item.url,
+        ) if part
+    )
+    plain = {"username": "Nova News Bot", "content": content[:1900], "allowed_mentions": {"parse": []}}
+    post_to_discord(session, webhook, plain)
+
 
 def run(state_path, webhook, session):
     data = read_state(state_path)
@@ -230,9 +277,10 @@ def run(state_path, webhook, session):
             save_state(state_path, data)
             LOG.info("Posted one %s article", item.source)
         except Exception as e:
-            LOG.error("Failed to post %s: %s", item.source, e)
-            errors.append(item.source + " post")
-            break
+            LOG.error("Failed to post %s (%s)", item.source, type(e).__name__)
+            errors.append(item.source + " post: " + type(e).__name__)
+            # Keep trying other announcements; this item remains unsent and will retry next run.
+            continue
     data["last_checked_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     data["last_check_errors"] = errors
     data["last_detected_new_count"] = len(fresh)
